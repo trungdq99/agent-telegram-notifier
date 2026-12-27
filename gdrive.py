@@ -149,11 +149,47 @@ def get_drive_service(config=None, interactive=False):
             hints.append("⚠️ Không tìm thấy file client_secrets.json. Hãy tải từ Google Cloud Console (OAuth Client ID) và đặt vào thư mục dự án.")
         raise PermissionError("\n".join(hints))
 
-def setup_gdrive_oauth(config=None):
+def _extract_auth_code(raw_input):
+    """Extract OAuth authorization code from a pasted redirect URL, query string, or raw code."""
+    import urllib.parse
+
+    value = (raw_input or "").strip().strip("'\"")
+    if not value:
+        raise ValueError("Chưa nhập authorization code hoặc redirect URL.")
+
+    if value.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(value)
+        params = urllib.parse.parse_qs(parsed.query)
+        if "error" in params:
+            err = params["error"][0]
+            raise ValueError(f"Google từ chối cấp quyền (error={err}).")
+        codes = params.get("code")
+        if not codes or not codes[0].strip():
+            raise ValueError("URL dán vào không chứa tham số 'code='.")
+        return codes[0].strip()
+
+    if value.startswith(("code=", "?code=")) or "&code=" in value:
+        params = urllib.parse.parse_qs(value.lstrip("?"))
+        if "error" in params:
+            err = params["error"][0]
+            raise ValueError(f"Google từ chối cấp quyền (error={err}).")
+        codes = params.get("code")
+        if codes and codes[0].strip():
+            return codes[0].strip()
+
+    if "%" in value:
+        value = urllib.parse.unquote(value)
+    return value
+
+
+def setup_gdrive_oauth(config=None, local_server=False):
     """
     Interactive OAuth 2.0 setup for Google Drive.
-    Opens browser for user authentication and stores token.
+    Default mode (remote/SSH-friendly): prints auth URL and lets user paste
+    either the redirected localhost URL or the authorization code directly.
+    Set local_server=True to open a local browser and capture the redirect automatically.
     """
+    import urllib.parse
     from googleapiclient.discovery import build
     from google_auth_oauthlib.flow import InstalledAppFlow
 
@@ -169,30 +205,58 @@ def setup_gdrive_oauth(config=None):
         sys.exit(1)
 
     print(f"\n📂 Sử dụng client secrets: {client_secrets}")
-    print("⏳ Đang mở trình duyệt để xác thực tài khoản Google...")
 
-    # Determine redirect URI port if web client
+    # Determine redirect URI / port (important for 'web' OAuth clients)
     port = 0
+    redirect_uri = "http://localhost"
     try:
         with open(client_secrets, "r", encoding="utf-8") as f:
             data = json.load(f)
             web_info = data.get("web", {})
             redirect_uris = web_info.get("redirect_uris", [])
+            if redirect_uris:
+                redirect_uri = redirect_uris[0]
             for uri in redirect_uris:
                 if "localhost:" in uri:
-                    import urllib.parse
                     p = urllib.parse.urlparse(uri).port
                     if p:
                         port = p
+                        redirect_uri = uri
                         break
     except Exception:
         pass
 
     flow = InstalledAppFlow.from_client_secrets_file(client_secrets, SCOPES)
-    if port != 0:
+
+    if local_server:
+        print("⏳ Đang mở trình duyệt để xác thực tài khoản Google...")
         creds = flow.run_local_server(port=port, prompt="consent")
     else:
-        creds = flow.run_local_server(port=0, prompt="consent")
+        flow.redirect_uri = redirect_uri
+        auth_url, _ = flow.authorization_url(
+            access_type="offline",
+            prompt="consent",
+        )
+        print("\n" + "=" * 65)
+        print("🔐 XÁC THỰC GOOGLE DRIVE (CHẾ ĐỘ REMOTE / SSH)")
+        print("=" * 65)
+        print("1. Mở đường link bên dưới trên trình duyệt (máy tính/điện thoại bất kỳ):")
+        print(f"\n{auth_url}\n")
+        print("2. Đăng nhập Google và bấm 'Cho phép' / 'Continue'.")
+        print(f"3. Trình duyệt sẽ chuyển hướng tới {redirect_uri}/?code=... (trang báo")
+        print("   'không thể truy cập trang web' là HOÀN TOÀN BÌNH THƯỜNG).")
+        print("4. Copy TOÀN BỘ URL trên thanh địa chỉ HOẶC chỉ riêng mã 'code' rồi dán vào dưới đây.")
+        print("=" * 65)
+
+        try:
+            raw_input = input("\n📋 Dán redirect URL hoặc authorization code: ")
+        except (KeyboardInterrupt, EOFError):
+            print("\n⚠️ Đã huỷ xác thực Google Drive.")
+            sys.exit(1)
+
+        code = _extract_auth_code(raw_input)
+        flow.fetch_token(code=code)
+        creds = flow.credentials
 
     token_file = get_token_file_path(config)
     os.makedirs(os.path.dirname(os.path.abspath(token_file)), exist_ok=True)
@@ -212,6 +276,8 @@ def setup_gdrive_oauth(config=None):
         print("=" * 65 + "\n")
     except Exception as e:
         print(f"✅ Đã lưu token thành công tại: {token_file} (Lưu ý: {e})")
+
+    return service
 
 def get_or_create_default_folder(service, folder_name="Agent Telegram Notifier"):
     """Find or create a dedicated folder in Google Drive for agent uploads."""
@@ -282,7 +348,8 @@ def upload_file_to_drive(file_path, config=None, folder_id=None, make_public=Tru
         drive_file = service.files().create(
             body=file_metadata,
             media_body=media,
-            fields="id, name, size, webViewLink, webContentLink"
+            fields="id, name, size, webViewLink, webContentLink",
+            supportsAllDrives=True
         ).execute()
 
         file_id = drive_file.get("id")
@@ -295,7 +362,8 @@ def upload_file_to_drive(file_path, config=None, folder_id=None, make_public=Tru
             try:
                 service.permissions().create(
                     fileId=file_id,
-                    body={"role": "reader", "type": "anyone"}
+                    body={"role": "reader", "type": "anyone"},
+                    supportsAllDrives=True
                 ).execute()
                 logging.info(f"Set public read permission for Drive file: {file_id}")
             except Exception as perm_err:
