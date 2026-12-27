@@ -23,12 +23,12 @@ Activate this skill whenever the user requests:
 ## 🛠️ CLI Dispatch Tool
 
 All deliveries are handled by the lightweight notifier wrapper:
-`NOTIFY_BIN="/Users/trungshin/development/agent-telegram-notifier/notify.sh"`
+`NOTIFY_BIN="$HOME/development/agent-telegram-notifier/notify.sh"`
 
 ### 1. Send a Photo / Image
 Use `--send-photo` with an optional `--caption`:
 ```bash
-/bin/sh /Users/trungshin/development/agent-telegram-notifier/notify.sh \
+/bin/sh $HOME/development/agent-telegram-notifier/notify.sh \
   --send-photo "/path/to/image.png" \
   --caption "🖼️ <b>Mô tả hình ảnh</b>"
 ```
@@ -37,7 +37,7 @@ Use `--send-photo` with an optional `--caption`:
 ### 2. Send a Document / Code / Large File
 Use `--send-file` (or `--send-doc`) with an optional `--caption`:
 ```bash
-/bin/sh /Users/trungshin/development/agent-telegram-notifier/notify.sh \
+/bin/sh $HOME/development/agent-telegram-notifier/notify.sh \
   --send-file "/path/to/document.md" \
   --caption "📄 <b>Kế hoạch triển khai</b>"
 ```
@@ -46,18 +46,18 @@ Use `--send-file` (or `--send-doc`) with an optional `--caption`:
 ### 3. Google Drive Options
 - **One-time Setup / Login**:
   ```bash
-  /bin/sh /Users/trungshin/development/agent-telegram-notifier/notify.sh --setup-gdrive
+  /bin/sh $HOME/development/agent-telegram-notifier/notify.sh --setup-gdrive
   ```
 - **Force Google Drive upload** (regardless of file size):
   ```bash
-  /bin/sh /Users/trungshin/development/agent-telegram-notifier/notify.sh \
+  /bin/sh $HOME/development/agent-telegram-notifier/notify.sh \
     --send-file "/path/to/file.zip" \
     --force-gdrive \
     --caption "📦 File quan trọng lưu trên Google Drive"
   ```
 - **Custom threshold**:
   ```bash
-  /bin/sh /Users/trungshin/development/agent-telegram-notifier/notify.sh \
+  /bin/sh $HOME/development/agent-telegram-notifier/notify.sh \
     --send-file "/path/to/file.zip" \
     --gdrive-threshold 5
   ```
@@ -73,7 +73,7 @@ TIMESTAMP=$(date +%s)
 SCREENSHOT_PATH="/tmp/screenshot_${TIMESTAMP}.png"
 screencapture -x "${SCREENSHOT_PATH}"
 
-/bin/sh /Users/trungshin/development/agent-telegram-notifier/notify.sh \
+/bin/sh $HOME/development/agent-telegram-notifier/notify.sh \
   --send-photo "${SCREENSHOT_PATH}" \
   --caption "📸 <b>Ảnh chụp màn hình macOS</b>"
 ```
@@ -86,7 +86,7 @@ TIMESTAMP=$(date +%s)
 SCREENSHOT_PATH="/tmp/android_screen_${TIMESTAMP}.png"
 adb exec-out screencap -p > "${SCREENSHOT_PATH}"
 
-/bin/sh /Users/trungshin/development/agent-telegram-notifier/notify.sh \
+/bin/sh $HOME/development/agent-telegram-notifier/notify.sh \
   --send-photo "${SCREENSHOT_PATH}" \
   --caption "📱 <b>Ảnh chụp màn hình Android Emulator/Device</b>"
 ```
@@ -108,7 +108,7 @@ If using `conpet` or `browser-skill`, capture the tab/page to a file, then call 
    - If document, code, archive, or any file > 10MB: use `--send-file` (automatically routes to Google Drive if >10MB).
 3. **Dispatch to Telegram**:
    ```bash
-   /bin/sh /Users/trungshin/development/agent-telegram-notifier/notify.sh \
+   /bin/sh $HOME/development/agent-telegram-notifier/notify.sh \
      --send-file "/absolute/path/to/file.ext" \
      --caption "📁 <b>File từ dự án:</b> <code>filename.ext</code>"
    ```

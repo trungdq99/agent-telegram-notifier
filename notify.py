@@ -48,7 +48,9 @@ def load_env(env_path=None):
     config = {
         "TELEGRAM_BOT_TOKEN": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
         "TELEGRAM_CHAT_ID": os.environ.get("TELEGRAM_CHAT_ID", ""),
+        "TELEGRAM_CHAT_MAP": os.environ.get("TELEGRAM_CHAT_MAP", ""),
         "TELEGRAM_THREAD_ID": os.environ.get("TELEGRAM_THREAD_ID", ""),
+        "TELEGRAM_THREAD_MAP": os.environ.get("TELEGRAM_THREAD_MAP", ""),
         "DEBOUNCE_SECONDS": os.environ.get("DEBOUNCE_SECONDS", "3"),
         "GDRIVE_THRESHOLD_MB": os.environ.get("GDRIVE_THRESHOLD_MB", "10"),
         "GDRIVE_CLIENT_SECRETS_FILE": os.environ.get("GDRIVE_CLIENT_SECRETS_FILE", ""),
@@ -69,6 +71,9 @@ def load_env(env_path=None):
                     val = val.strip()
                     if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
                         val = val[1:-1]
+                    # Preserve existing environment variable if .env value is empty
+                    if not val and os.environ.get(key):
+                        continue
                     config[key] = val
         except Exception as e:
             logging.error(f"Error reading .env at {env_path}: {e}")
@@ -77,14 +82,17 @@ def load_env(env_path=None):
 
 def get_git_info(cwd):
     """
-    Detect git project details and whether the cwd is inside a git worktree.
+    Detect git project details, user identity, and worktree status.
     Returns:
       {
         "is_git": bool,
         "is_worktree": bool,
         "project": str,
         "worktree": str or None,
-        "branch": str or None
+        "branch": str or None,
+        "toplevel": str or None,
+        "user_name": str or "",
+        "user_email": str or ""
       }
     """
     def run_git(args):
@@ -105,7 +113,10 @@ def get_git_info(cwd):
             "is_worktree": False,
             "project": os.path.basename(os.path.abspath(cwd)),
             "worktree": None,
-            "branch": None
+            "branch": None,
+            "toplevel": None,
+            "user_name": "",
+            "user_email": ""
         }
 
     git_dir = run_git(["rev-parse", "--git-dir"])
@@ -114,6 +125,8 @@ def get_git_info(cwd):
     branch = run_git(["branch", "--show-current"])
     if not branch:
         branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    user_name = run_git(["config", "user.name"]) or ""
+    user_email = run_git(["config", "user.email"]) or ""
 
     if not git_dir or not git_common_dir or not toplevel:
         return {
@@ -121,7 +134,10 @@ def get_git_info(cwd):
             "is_worktree": False,
             "project": os.path.basename(os.path.abspath(cwd)),
             "worktree": None,
-            "branch": branch
+            "branch": branch,
+            "toplevel": None,
+            "user_name": user_name,
+            "user_email": user_email
         }
 
     abs_git_dir = os.path.realpath(os.path.abspath(os.path.join(cwd, git_dir)))
@@ -144,8 +160,196 @@ def get_git_info(cwd):
         "is_worktree": is_worktree,
         "project": project_name,
         "worktree": worktree_name,
-        "branch": branch
+        "branch": branch,
+        "toplevel": abs_toplevel,
+        "user_name": user_name,
+        "user_email": user_email
     }
+
+def resolve_thread_id(config, cwd=None, git_info=None, cli_thread_id=None):
+    """
+    Resolve Telegram Thread ID (Topic ID) for multi-user / multi-project setups.
+    Priority:
+      1. Explicit CLI argument (--thread-id)
+      2. Environment variable: TELEGRAM_THREAD_ID in os.environ (if non-empty)
+      3. Local project configuration: <cwd>/.env.telegram or <cwd>/.env
+      4. TELEGRAM_THREAD_MAP based on git user.name, user.email, project name, or cwd path
+      5. Global TELEGRAM_THREAD_ID from root .env
+    """
+    if cli_thread_id:
+        return str(cli_thread_id).strip()
+
+    # 1. Check runtime environment variable
+    env_thread = os.environ.get("TELEGRAM_THREAD_ID", "").strip()
+    if env_thread:
+        return env_thread
+
+    # 2. Check local project configuration in cwd or git toplevel
+    candidate_dirs = []
+    if cwd and os.path.isdir(cwd):
+        curr = os.path.abspath(cwd)
+        home_dir = os.path.expanduser("~")
+        while curr and curr != "/" and curr != home_dir:
+            candidate_dirs.append(curr)
+            curr = os.path.dirname(curr)
+    if git_info and git_info.get("toplevel") and os.path.abspath(git_info["toplevel"]) not in candidate_dirs:
+        candidate_dirs.append(os.path.abspath(git_info["toplevel"]))
+
+    for d in candidate_dirs:
+        # Check .env.telegram first (dedicated for telegram settings in project)
+        env_tg = os.path.join(d, ".env.telegram")
+        if os.path.isfile(env_tg):
+            try:
+                with open(env_tg, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("TELEGRAM_THREAD_ID="):
+                            val = line.split("=", 1)[1].strip().strip('"\'')
+                            if val:
+                                return val
+            except Exception as e:
+                logging.debug(f"Error reading {env_tg}: {e}")
+
+        # Check standard .env in project directory (if not the notifier script dir)
+        env_proj = os.path.join(d, ".env")
+        if os.path.isfile(env_proj) and os.path.abspath(env_proj) != os.path.abspath(os.path.join(SCRIPT_DIR, ".env")):
+            try:
+                with open(env_proj, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("TELEGRAM_THREAD_ID="):
+                            val = line.split("=", 1)[1].strip().strip('"\'')
+                            if val:
+                                return val
+            except Exception as e:
+                logging.debug(f"Error reading {env_proj}: {e}")
+
+    # 3. Check TELEGRAM_THREAD_MAP
+    thread_map_raw = config.get("TELEGRAM_THREAD_MAP", "").strip()
+    if thread_map_raw:
+        thread_map = {}
+        try:
+            if thread_map_raw.startswith("{") and thread_map_raw.endswith("}"):
+                thread_map = json.loads(thread_map_raw)
+            else:
+                for item in thread_map_raw.split(","):
+                    if ":" in item:
+                        k, v = item.split(":", 1)
+                        thread_map[k.strip()] = v.strip()
+        except Exception as e:
+            logging.warning(f"Could not parse TELEGRAM_THREAD_MAP: {e}")
+
+        if thread_map:
+            user_email = (git_info.get("user_email") or "").strip().lower() if git_info else ""
+            user_name = (git_info.get("user_name") or "").strip().lower() if git_info else ""
+            project = (git_info.get("project") or "").strip().lower() if git_info else ""
+            cwd_str = (cwd or "").lower()
+
+            for key, tid in thread_map.items():
+                k = key.strip().lower()
+                if not k:
+                    continue
+                if (user_email and k in user_email) or \
+                   (user_name and k in user_name) or \
+                   (project and k == project) or \
+                   (k in cwd_str):
+                    return str(tid).strip()
+
+    # 4. Fallback to global config
+    return config.get("TELEGRAM_THREAD_ID", "").strip()
+
+def resolve_chat_id(config, cwd=None, git_info=None, cli_chat_id=None):
+    """
+    Resolve Telegram Chat ID for multi-user / multi-project setups.
+    Priority:
+      1. Explicit CLI argument (--chat-id)
+      2. Environment variable: TELEGRAM_CHAT_ID in os.environ (if non-empty)
+      3. Local project configuration: <cwd>/.env.telegram or <cwd>/.env
+      4. TELEGRAM_CHAT_MAP based on git user.name, user.email, project name, or cwd path
+      5. Global TELEGRAM_CHAT_ID from root .env
+    """
+    if cli_chat_id:
+        return str(cli_chat_id).strip()
+
+    # 1. Check runtime environment variable
+    env_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if env_chat:
+        return env_chat
+
+    # 2. Check local project configuration in cwd or git toplevel
+    candidate_dirs = []
+    if cwd and os.path.isdir(cwd):
+        curr = os.path.abspath(cwd)
+        home_dir = os.path.expanduser("~")
+        while curr and curr != "/" and curr != home_dir:
+            candidate_dirs.append(curr)
+            curr = os.path.dirname(curr)
+    if git_info and git_info.get("toplevel") and os.path.abspath(git_info["toplevel"]) not in candidate_dirs:
+        candidate_dirs.append(os.path.abspath(git_info["toplevel"]))
+
+    for d in candidate_dirs:
+        # Check .env.telegram first (dedicated for telegram settings in project)
+        env_tg = os.path.join(d, ".env.telegram")
+        if os.path.isfile(env_tg):
+            try:
+                with open(env_tg, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("TELEGRAM_CHAT_ID="):
+                            val = line.split("=", 1)[1].strip().strip('"\'')
+                            if val:
+                                return val
+            except Exception as e:
+                logging.debug(f"Error reading {env_tg}: {e}")
+
+        # Check standard .env in project directory (if not the notifier script dir)
+        env_proj = os.path.join(d, ".env")
+        if os.path.isfile(env_proj) and os.path.abspath(env_proj) != os.path.abspath(os.path.join(SCRIPT_DIR, ".env")):
+            try:
+                with open(env_proj, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("TELEGRAM_CHAT_ID="):
+                            val = line.split("=", 1)[1].strip().strip('"\'')
+                            if val:
+                                return val
+            except Exception as e:
+                logging.debug(f"Error reading {env_proj}: {e}")
+
+    # 3. Check TELEGRAM_CHAT_MAP
+    chat_map_raw = config.get("TELEGRAM_CHAT_MAP", "").strip()
+    if chat_map_raw:
+        chat_map = {}
+        try:
+            if chat_map_raw.startswith("{") and chat_map_raw.endswith("}"):
+                chat_map = json.loads(chat_map_raw)
+            else:
+                for item in chat_map_raw.split(","):
+                    if ":" in item:
+                        k, v = item.split(":", 1)
+                        chat_map[k.strip()] = v.strip()
+        except Exception as e:
+            logging.warning(f"Could not parse TELEGRAM_CHAT_MAP: {e}")
+
+        if chat_map:
+            user_email = (git_info.get("user_email") or "").strip().lower() if git_info else ""
+            user_name = (git_info.get("user_name") or "").strip().lower() if git_info else ""
+            project = (git_info.get("project") or "").strip().lower() if git_info else ""
+            cwd_str = (cwd or "").lower()
+
+            for key, cid in chat_map.items():
+                k = key.strip().lower()
+                if not k:
+                    continue
+                if (user_email and k in user_email) or \
+                   (user_name and k in user_name) or \
+                   (project and k == project) or \
+                   (k in cwd_str):
+                    return str(cid).strip()
+
+    # 4. Fallback to global config
+    return config.get("TELEGRAM_CHAT_ID", "").strip()
+
 
 def is_subagent(agent, payload):
     """
@@ -347,6 +551,19 @@ def send_telegram(bot_token, chat_id, message_html, thread_id=None, timeout=6.0)
         except ValueError:
             pass
             
+    import shutil
+    if shutil.which("curl"):
+        try:
+            cmd = ["curl", "-4", "-s", "-S", url, "-H", "Content-Type: application/json", "-d", json.dumps(payload)]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=int(timeout))
+            if res.returncode == 0 and res.stdout:
+                res_json = json.loads(res.stdout)
+                if res_json.get("ok"):
+                    return True, "Success"
+                return False, res_json.get("description", "Unknown Telegram API error")
+        except Exception as curl_err:
+            logging.warning(f"curl send_telegram failed, falling back to urllib: {curl_err}")
+
     try:
         req = urllib.request.Request(
             url,
@@ -403,7 +620,7 @@ def build_gdrive_file_message(filename, size_formatted, drive_link, caption=""):
     lines.append(f"⏰ <b>Thời gian:</b> {now_str}")
     return "\n".join(lines)
 
-def send_telegram_file(bot_token, chat_id, file_path, file_type="document", caption="", thread_id=None, timeout=15.0, config=None, force_gdrive=False, gdrive_threshold=None):
+def send_telegram_file(bot_token, chat_id, file_path, file_type="document", caption="", thread_id=None, timeout=180.0, config=None, force_gdrive=False, gdrive_threshold=None):
     """
     Send photo or document via Telegram Bot API or Google Drive for large files (> 10MB).
     - If file_size > threshold (default 10MB) or force_gdrive is True:
@@ -481,6 +698,23 @@ def send_telegram_file(bot_token, chat_id, file_path, file_type="document", capt
             caption = caption[:1017] + "..."
         fields["caption"] = caption
 
+    # Try curl first for robust streaming upload and avoid socket write timeout on large payloads
+    import shutil
+    if shutil.which("curl"):
+        try:
+            cmd = ["curl", "-4", "-s", "-S", url]
+            for k, v in fields.items():
+                cmd.extend(["-F", f"{k}={v}"])
+            cmd.extend(["-F", f"{field_file}=@{file_path}"])
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=int(timeout))
+            if res.returncode == 0 and res.stdout:
+                res_json = json.loads(res.stdout)
+                if res_json.get("ok"):
+                    return True, "Success"
+                return False, res_json.get("description", "Unknown Telegram API error")
+        except Exception as curl_err:
+            logging.warning(f"curl upload failed, falling back to urllib: {curl_err}")
+
     try:
         content_type, body = build_multipart(fields, [(field_file, file_path)])
         req = urllib.request.Request(
@@ -513,7 +747,7 @@ def format_agent_name(name):
             return f"{emoji} {display}"
     return f"🤖 {name.title()}"
 
-def build_task_completed_message(agent_display, project_name, is_worktree, worktree_name, branch_name, task_text):
+def build_task_completed_message(agent_display, project_name, is_worktree, worktree_name, branch_name, task_text, user_name=None):
     """Build clean, formatted HTML notification message for task completion."""
     now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     
@@ -523,6 +757,8 @@ def build_task_completed_message(agent_display, project_name, is_worktree, workt
         f"<b>Agent:</b> {html.escape(agent_display)}",
         f"📁 <b>Dự án:</b> <b>{html.escape(project_name)}</b>",
     ]
+    if user_name:
+        lines.append(f"👤 <b>Người làm:</b> <code>{html.escape(user_name)}</code>")
     
     if is_worktree and worktree_name:
         branch_desc = f" (nhánh <code>{html.escape(branch_name)}</code>)" if branch_name else ""
@@ -538,7 +774,7 @@ def build_task_completed_message(agent_display, project_name, is_worktree, workt
     
     return "\n".join(lines)
 
-def build_ask_question_message(agent_display, project_name, is_worktree, worktree_name, branch_name, q_items):
+def build_ask_question_message(agent_display, project_name, is_worktree, worktree_name, branch_name, q_items, user_name=None):
     """Build clean, formatted HTML notification message when an agent asks a question / choices."""
     now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     
@@ -548,6 +784,8 @@ def build_ask_question_message(agent_display, project_name, is_worktree, worktre
         f"<b>Agent:</b> {html.escape(agent_display)}",
         f"📁 <b>Dự án:</b> <b>{html.escape(project_name)}</b>",
     ]
+    if user_name:
+        lines.append(f"👤 <b>Người làm:</b> <code>{html.escape(user_name)}</code>")
     
     if is_worktree and worktree_name:
         branch_desc = f" (nhánh <code>{html.escape(branch_name)}</code>)" if branch_name else ""
@@ -568,7 +806,7 @@ def build_ask_question_message(agent_display, project_name, is_worktree, worktre
     lines.append(f"⏰ <b>Thời gian:</b> {now_str}")
     return "\n".join(lines)
 
-def build_permission_message(agent_display, project_name, is_worktree, worktree_name, branch_name, operation_text):
+def build_permission_message(agent_display, project_name, is_worktree, worktree_name, branch_name, operation_text, user_name=None):
     """Build notification message when an agent requires user permission."""
     now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     
@@ -578,6 +816,8 @@ def build_permission_message(agent_display, project_name, is_worktree, worktree_
         f"<b>Agent:</b> {html.escape(agent_display)}",
         f"📁 <b>Dự án:</b> <b>{html.escape(project_name)}</b>",
     ]
+    if user_name:
+        lines.append(f"👤 <b>Người làm:</b> <code>{html.escape(user_name)}</code>")
     
     if is_worktree and worktree_name:
         branch_desc = f" (nhánh <code>{html.escape(branch_name)}</code>)" if branch_name else ""
@@ -613,6 +853,8 @@ def main():
     parser.add_argument("--send-photo", help="Send a photo directly via Telegram")
     parser.add_argument("--send-file", "--send-doc", dest="send_file", help="Send a document or file directly via Telegram")
     parser.add_argument("--caption", default="", help="Caption for photo or file")
+    parser.add_argument("--chat-id", help="Override Telegram Chat ID")
+    parser.add_argument("--thread-id", help="Override Telegram message thread ID (Topic ID)")
     parser.add_argument("--setup-gdrive", action="store_true", help="Interactive OAuth 2.0 setup for Google Drive")
     parser.add_argument("--force-gdrive", action="store_true", help="Force upload to Google Drive regardless of file size")
     parser.add_argument("--gdrive-threshold", type=float, help="File size threshold in MB for Google Drive upload (default: 10)")
@@ -620,8 +862,9 @@ def main():
 
     config = load_env(args.env_file)
     bot_token = config.get("TELEGRAM_BOT_TOKEN")
-    chat_id = config.get("TELEGRAM_CHAT_ID")
-    thread_id = config.get("TELEGRAM_THREAD_ID")
+    git_info_cli = get_git_info(args.cwd) if args.cwd else None
+    chat_id = resolve_chat_id(config, args.cwd, git_info=git_info_cli, cli_chat_id=args.chat_id)
+    thread_id = resolve_thread_id(config, args.cwd, git_info=git_info_cli, cli_thread_id=args.thread_id)
     min_interval = float(config.get("DEBOUNCE_SECONDS", "3"))
 
     # Interactive Google Drive OAuth setup
@@ -770,6 +1013,7 @@ def main():
     is_worktree = git_info["is_worktree"]
     worktree_name = git_info["worktree"]
     branch_name = git_info["branch"]
+    user_name = git_info.get("user_name")
 
     agent_display = format_agent_name(agent)
     cache_dir = os.path.join(SCRIPT_DIR, ".cache")
@@ -781,14 +1025,16 @@ def main():
             if not check_and_set_debounce(cache_dir, debounce_key, min_seconds=min_interval):
                 finish(0)
             msg_html = build_ask_question_message(
-                agent_display, project_name, is_worktree, worktree_name, branch_name, ask_data
+                agent_display, project_name, is_worktree, worktree_name, branch_name, ask_data,
+                user_name=user_name
             )
         else: # permission_request
             debounce_key = f"perm:{agent}:{project_name}:{worktree_name or branch_name}"
             if not check_and_set_debounce(cache_dir, debounce_key, min_seconds=min_interval):
                 finish(0)
             msg_html = build_permission_message(
-                agent_display, project_name, is_worktree, worktree_name, branch_name, ask_data
+                agent_display, project_name, is_worktree, worktree_name, branch_name, ask_data,
+                user_name=user_name
             )
 
     # Handle Task Completed
@@ -821,7 +1067,8 @@ def main():
             is_worktree=is_worktree,
             worktree_name=worktree_name,
             branch_name=branch_name,
-            task_text=task_text
+            task_text=task_text,
+            user_name=user_name
         )
 
     if args.dry_run:
@@ -830,10 +1077,13 @@ def main():
         print("-------------------------")
         sys.exit(0)
 
+    effective_chat_id = resolve_chat_id(config, cwd, git_info, cli_chat_id=args.chat_id)
+    effective_thread_id = resolve_thread_id(config, cwd, git_info, cli_thread_id=args.thread_id)
+
     # Send message
-    ok, res = send_telegram(bot_token, chat_id, msg_html, thread_id)
+    ok, res = send_telegram(bot_token, effective_chat_id, msg_html, effective_thread_id)
     if ok:
-        logging.info(f"Notification sent successfully: {debounce_key}")
+        logging.info(f"Notification sent successfully: {debounce_key} (chat_id={effective_chat_id}, thread_id={effective_thread_id})")
     else:
         logging.error(f"Failed to send notification: {res}")
 

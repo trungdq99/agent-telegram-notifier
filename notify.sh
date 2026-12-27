@@ -4,9 +4,11 @@
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# Find suitable python3 (prioritize mcp_servers conda env with all dependencies)
+# Find suitable python3 (prioritize project conda env with all dependencies)
 PYTHON_BIN=""
-if [ -n "$HOME" ] && [ -x "$HOME/miniconda3/envs/mcp_servers/bin/python" ]; then
+if [ -n "$HOME" ] && [ -x "$HOME/miniconda3/envs/agent-telegram-notifier/bin/python" ]; then
+    PYTHON_BIN="$HOME/miniconda3/envs/agent-telegram-notifier/bin/python"
+elif [ -n "$HOME" ] && [ -x "$HOME/miniconda3/envs/mcp_servers/bin/python" ]; then
     PYTHON_BIN="$HOME/miniconda3/envs/mcp_servers/bin/python"
 elif [ -x "/opt/homebrew/bin/python3" ]; then
     PYTHON_BIN="/opt/homebrew/bin/python3"
